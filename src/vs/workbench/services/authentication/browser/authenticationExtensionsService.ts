@@ -24,6 +24,9 @@ import { Emitter } from '../../../../base/common/event.js';
 import { IProductService } from '../../../../platform/product/common/productService.js';
 import { ExtensionIdentifier } from '../../../../platform/extensions/common/extensions.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
+import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+import { extUri } from '../../../../base/common/resources.js';
+import { URI } from '../../../../base/common/uri.js';
 
 // OAuth2 spec prohibits space in a scope, so use that to join them.
 const SCOPESLIST_SEPARATOR = ' ';
@@ -48,6 +51,8 @@ interface SessionAccessRequest {
 }
 
 // TODO@TylerLeonhardt: This should all go in MainThreadAuthentication
+const FOLDER_ACCOUNT_PREFERENCES_KEY = 'authentication.folderAccountPreferences';
+
 export class AuthenticationExtensionsService extends Disposable implements IAuthenticationExtensionsService {
 	declare readonly _serviceBrand: undefined;
 	private _signInRequestItems = new Map<string, SessionRequestInfo>();
@@ -70,7 +75,8 @@ export class AuthenticationExtensionsService extends Disposable implements IAuth
 		@IAuthenticationService private readonly _authenticationService: IAuthenticationService,
 		@IAuthenticationUsageService private readonly _authenticationUsageService: IAuthenticationUsageService,
 		@IAuthenticationAccessService private readonly _authenticationAccessService: IAuthenticationAccessService,
-		@ILogService private readonly _logService: ILogService
+		@ILogService private readonly _logService: ILogService,
+		@IWorkspaceContextService private readonly _workspaceContextService: IWorkspaceContextService,
 	) {
 		super();
 		this._inheritAuthAccountPreferenceParentToChildren = this._productService.inheritAuthAccountPreference || {};
@@ -239,13 +245,10 @@ export class AuthenticationExtensionsService extends Disposable implements IAuth
 		const parentExtensionId = this._inheritAuthAccountPreferenceChildToParent[realExtensionId] ?? realExtensionId;
 		const key = this._getKey(parentExtensionId, providerId);
 
-		// Store the preference in the workspace storage so that each workspace can use its own account.
-		// The application storage only seeds a default for new workspaces: it is written the first time,
-		// so that switching accounts in one workspace does not change the account used in other workspaces.
+		// Each workspace keeps its own account choice. The choice is also recorded against the workspace's
+		// folders so that a workspace opened on a folder inside them (a "sub workspace") inherits it.
 		this.storageService.store(key, account.label, StorageScope.WORKSPACE, StorageTarget.MACHINE);
-		if (this.storageService.get(key, StorageScope.APPLICATION) === undefined) {
-			this.storageService.store(key, account.label, StorageScope.APPLICATION, StorageTarget.MACHINE);
-		}
+		this._updateFolderAccountPreferences(key, account.label);
 
 		const childrenExtensions = this._inheritAuthAccountPreferenceParentToChildren[parentExtensionId];
 		const extensionIds = childrenExtensions ? [parentExtensionId, ...childrenExtensions] : [parentExtensionId];
@@ -259,8 +262,10 @@ export class AuthenticationExtensionsService extends Disposable implements IAuth
 		const realExtensionId = ExtensionIdentifier.toKey(extensionId);
 		const key = this._getKey(this._inheritAuthAccountPreferenceChildToParent[realExtensionId] ?? realExtensionId, providerId);
 
-		// If a preference is set in the workspace, use that. Otherwise, use the global preference.
-		return this.storageService.get(key, StorageScope.WORKSPACE) ?? this.storageService.get(key, StorageScope.APPLICATION);
+		// If a preference is set in this workspace, use that. Otherwise, inherit the preference of the
+		// closest workspace whose folder contains this workspace's folder. Unrelated workspaces never
+		// share a preference, so a new workspace asks which account to use.
+		return this.storageService.get(key, StorageScope.WORKSPACE) ?? this._getInheritedAccountPreference(key);
 	}
 
 	removeAccountPreference(extensionId: string, providerId: string): void {
@@ -273,10 +278,78 @@ export class AuthenticationExtensionsService extends Disposable implements IAuth
 		// to remove them first... and in case this gets called from somewhere else in the future.
 		this.storageService.remove(key, StorageScope.WORKSPACE);
 		this.storageService.remove(key, StorageScope.APPLICATION);
+		this._updateFolderAccountPreferences(key, undefined);
 	}
 
 	private _getKey(extensionId: string, providerId: string): string {
 		return `${extensionId}-${providerId}`;
+	}
+
+	private _readFolderAccountPreferences(): Record<string, Record<string, string>> {
+		const raw = this.storageService.get(FOLDER_ACCOUNT_PREFERENCES_KEY, StorageScope.APPLICATION);
+		if (!raw) {
+			return {};
+		}
+		try {
+			const parsed = JSON.parse(raw);
+			return parsed && typeof parsed === 'object' ? parsed : {};
+		} catch {
+			return {};
+		}
+	}
+
+	private _getWorkspaceFolderUris(): URI[] {
+		return this._workspaceContextService.getWorkspace().folders.map(folder => folder.uri);
+	}
+
+	private _updateFolderAccountPreferences(key: string, accountLabel: string | undefined): void {
+		const folders = this._getWorkspaceFolderUris();
+		if (!folders.length) {
+			return;
+		}
+		const preferences = this._readFolderAccountPreferences();
+		for (const folder of folders) {
+			const folderKey = folder.toString();
+			const folderPreferences = preferences[folderKey] ?? {};
+			if (accountLabel === undefined) {
+				delete folderPreferences[key];
+			} else {
+				folderPreferences[key] = accountLabel;
+			}
+			if (Object.keys(folderPreferences).length) {
+				preferences[folderKey] = folderPreferences;
+			} else {
+				delete preferences[folderKey];
+			}
+		}
+		this.storageService.store(FOLDER_ACCOUNT_PREFERENCES_KEY, JSON.stringify(preferences), StorageScope.APPLICATION, StorageTarget.MACHINE);
+	}
+
+	private _getInheritedAccountPreference(key: string): string | undefined {
+		const preferences = this._readFolderAccountPreferences();
+		let best: { depth: number; label: string } | undefined;
+		for (const folder of this._getWorkspaceFolderUris()) {
+			for (const [parentKey, parentPreferences] of Object.entries(preferences)) {
+				const label = parentPreferences[key];
+				if (typeof label !== 'string') {
+					continue;
+				}
+				let parent: URI;
+				try {
+					parent = URI.parse(parentKey);
+				} catch {
+					continue;
+				}
+				if (!extUri.isEqualOrParent(folder, parent)) {
+					continue;
+				}
+				const depth = parent.path.length;
+				if (!best || depth > best.depth) {
+					best = { depth, label };
+				}
+			}
+		}
+		return best?.label;
 	}
 
 	// TODO@TylerLeonhardt: Remove all of this after a couple iterations
