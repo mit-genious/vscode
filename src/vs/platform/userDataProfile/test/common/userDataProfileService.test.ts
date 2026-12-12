@@ -364,4 +364,38 @@ suite('UserDataProfileService (Common)', () => {
 		assert.deepStrictEqual(testObject.profiles[3].id, profile2.id);
 	});
 
+
+	test('sub workspace uses the profile of its master workspace', async () => {
+		const master = URI.file('/work');
+		const sub = URI.file('/work/project-a');
+		const profile = await testObject.createProfile('id', 'name', {}, { id: master.path, uri: master });
+
+		assert.deepStrictEqual(testObject.getProfileForWorkspace({ id: sub.path, uri: sub })?.id, profile.id);
+		assert.deepStrictEqual(testObject.getProfileForWorkspace({ id: '/workshop', uri: URI.file('/workshop') }), undefined);
+	});
+
+	test('closest master workspace wins and a sub workspace can set its own profile', async () => {
+		const master = URI.file('/work');
+		const team = URI.file('/work/team');
+		const sub = URI.file('/work/team/project-a');
+		await testObject.createProfile('id1', 'name1', {}, { id: master.path, uri: master });
+		const teamProfile = await testObject.createProfile('id2', 'name2', {}, { id: team.path, uri: team });
+		const ownProfile = await testObject.createProfile('id3', 'name3');
+
+		assert.deepStrictEqual(testObject.getProfileForWorkspace({ id: sub.path, uri: sub })?.id, teamProfile.id);
+
+		await testObject.setProfileForWorkspace({ id: sub.path, uri: sub }, ownProfile);
+		assert.deepStrictEqual(testObject.getProfileForWorkspace({ id: sub.path, uri: sub })?.id, ownProfile.id);
+	});
+
+	test('unsetting a sub workspace keeps the master workspace profile', async () => {
+		const master = URI.file('/work');
+		const sub = URI.file('/work/project-a');
+		const profile = await testObject.createProfile('id', 'name', {}, { id: master.path, uri: master });
+
+		testObject.unsetWorkspace({ id: sub.path, uri: sub });
+
+		assert.deepStrictEqual(testObject.getProfileForWorkspace({ id: master.path, uri: master })?.id, profile.id);
+	});
+
 });

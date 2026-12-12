@@ -537,7 +537,7 @@ export class UserDataProfilesService extends Disposable implements IUserDataProf
 	unsetWorkspace(workspaceIdentifier: IAnyWorkspaceIdentifier, transient: boolean = false): void {
 		const workspace = this.getWorkspace(workspaceIdentifier);
 		if (URI.isUri(workspace)) {
-			const currentlyAssociatedProfile = this.getProfileForWorkspace(workspaceIdentifier);
+			const currentlyAssociatedProfile = this.getProfileAssociatedToWorkspace(workspace);
 			if (currentlyAssociatedProfile) {
 				this.updateProfile(currentlyAssociatedProfile, { workspaces: currentlyAssociatedProfile.workspaces?.filter(w => !this.uriIdentityService.extUri.isEqual(w, workspace)) });
 			}
@@ -599,9 +599,37 @@ export class UserDataProfilesService extends Disposable implements IUserDataProf
 			return this.profiles.find(p => p.isAgentsWindowProfile);
 		}
 
+		return this.getProfileAssociatedToWorkspace(workspace)
+			?? (isSingleFolderWorkspaceIdentifier(workspaceIdentifier) ? this.getProfileOfParentFolderWorkspace(workspaceIdentifier.uri) : undefined);
+	}
+
+	private getProfileAssociatedToWorkspace(workspace: URI | string): IUserDataProfile | undefined {
 		return URI.isUri(workspace)
 			? this.profiles.find(p => p.workspaces?.some(w => this.uriIdentityService.extUri.isEqual(w, workspace)))
 			: (this.profilesObject.emptyWindows.get(workspace) ?? this.transientProfilesObject.emptyWindows.get(workspace));
+	}
+
+	/**
+	 * A folder that is inside the folder of another workspace (a "sub workspace") uses the profile of the
+	 * closest such workspace until a profile is set for it.
+	 */
+	private getProfileOfParentFolderWorkspace(folder: URI): IUserDataProfile | undefined {
+		let result: { profile: IUserDataProfile; depth: number } | undefined;
+		for (const profile of this.profiles) {
+			if (profile.isTransient) {
+				continue;
+			}
+			for (const workspace of profile.workspaces ?? []) {
+				if (this.uriIdentityService.extUri.isEqual(workspace, folder) || !this.uriIdentityService.extUri.isEqualOrParent(folder, workspace)) {
+					continue;
+				}
+				const depth = workspace.path.length;
+				if (!result || depth > result.depth) {
+					result = { profile, depth };
+				}
+			}
+		}
+		return result?.profile;
 	}
 
 	protected getWorkspace(workspaceIdentifier: IAnyWorkspaceIdentifier): URI | string {
