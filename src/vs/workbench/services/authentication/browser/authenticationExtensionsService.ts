@@ -239,11 +239,13 @@ export class AuthenticationExtensionsService extends Disposable implements IAuth
 		const parentExtensionId = this._inheritAuthAccountPreferenceChildToParent[realExtensionId] ?? realExtensionId;
 		const key = this._getKey(parentExtensionId, providerId);
 
-		// Store the preference in the workspace and application storage. This allows new workspaces to
-		// have a preference set already to limit the number of prompts that are shown... but also allows
-		// a specific workspace to override the global preference.
+		// Store the preference in the workspace storage so that each workspace can use its own account.
+		// The application storage only seeds a default for new workspaces: it is written the first time,
+		// so that switching accounts in one workspace does not change the account used in other workspaces.
 		this.storageService.store(key, account.label, StorageScope.WORKSPACE, StorageTarget.MACHINE);
-		this.storageService.store(key, account.label, StorageScope.APPLICATION, StorageTarget.MACHINE);
+		if (this.storageService.get(key, StorageScope.APPLICATION) === undefined) {
+			this.storageService.store(key, account.label, StorageScope.APPLICATION, StorageTarget.MACHINE);
+		}
 
 		const childrenExtensions = this._inheritAuthAccountPreferenceParentToChildren[parentExtensionId];
 		const extensionIds = childrenExtensions ? [parentExtensionId, ...childrenExtensions] : [parentExtensionId];
